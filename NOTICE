@@ -1,0 +1,15 @@
+tossinvest-py
+Copyright 2026 SuhJae
+
+This product is licensed under the Apache License, Version 2.0 (the "License");
+you may not use this software except in compliance with the License.
+You may obtain a copy of the License in the LICENSE file or at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+This is a Python port of tossinvest-rust
+(https://github.com/SuhJae/tossinvest-rust).
+
+This is an unofficial, community-maintained client. It is not affiliated with,
+endorsed by, or sponsored by Toss Securities (토스증권) / Viva Republica.
+"Toss" and "Toss Securities" are trademarks of their respective owners.
