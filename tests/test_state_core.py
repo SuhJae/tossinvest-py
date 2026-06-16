@@ -385,6 +385,36 @@ def test_driver_fill_marks_holdings_only_when_leased():
     assert any(w.kind == WorkKind.HOLDINGS for w in due2.work_items)
 
 
+def test_driver_failed_dirty_fetch_does_not_wedge_inflight():
+    """Regression (F2): a transient dirty-fetch failure must NOT pin the resource in
+    _inflight_dirty forever. Clearing the inflight reservation re-arms re-fetch."""
+    drv = StateDriver()
+    drv.ingest(_observed(order("A", OrderStatus.PENDING)))
+    drv.lease_holdings()  # seeds an initial Holdings dirty mark
+
+    # Poll drains Holdings out of the dirty set and INTO _inflight_dirty.
+    due1 = drv.poll(now=0.0)
+    assert any(w.kind == WorkKind.HOLDINGS for w in due1.work_items)
+    assert Holdings() in drv._inflight_dirty
+    assert Holdings() not in drv.dirty  # drain cleared the dirty mark
+
+    # Simulate the fetch FAILING: no HoldingsResult ingested, so the .discard never
+    # runs. Without the fix, Holdings stays in _inflight_dirty forever and the next
+    # poll subtracts it out of leased_available, never re-emitting a HOLDINGS item.
+    due_wedged = drv.poll(now=0.0)
+    assert all(w.kind != WorkKind.HOLDINGS for w in due_wedged.work_items)
+
+    # The pump's failure path clears the inflight reservation (and re-marks dirty).
+    drv.clear_inflight_dirty({Holdings()}, remark=True)
+    assert Holdings() not in drv._inflight_dirty
+    assert Holdings() in drv.dirty
+
+    # The next eligible poll re-emits the HOLDINGS work item (no longer wedged).
+    due2 = drv.poll(now=0.0)
+    assert any(w.kind == WorkKind.HOLDINGS for w in due2.work_items)
+    assert Holdings() in drv._inflight_dirty
+
+
 def test_driver_price_lease_drives_batched_prices():
     clock = _Clock()
     drv = StateDriver(clock=clock, rng=lambda: 0.0)
@@ -396,6 +426,127 @@ def test_driver_price_lease_drives_batched_prices():
     price_work = [w for w in due.work_items if w.kind == WorkKind.PRICES]
     assert len(price_work) == 1  # N symbols coalesce into ONE poll
     assert set(price_work[0].symbols) == {"005930", "AAPL"}
+
+
+# ── F6: demand-gate the OPEN sweep so an idle handle truly parks ───────────────
+
+
+def _poll_due(drv: StateDriver, clock: _Clock):
+    """Arm + step past the deadline and return the Due of a now-due poll."""
+    drv.poll(now=clock.t)
+    clock.t = drv.scheduler.deadline + 1.0
+    return drv.poll(now=clock.t)
+
+
+def test_f6_idle_handle_emits_no_open_sweep_over_several_polls():
+    """(a) No tracked orders + no watch_orders lease -> ZERO sweeps, ever."""
+    clock = _Clock()
+    drv = StateDriver(clock=clock, rng=lambda: 0.0)
+    for _ in range(5):
+        due = _poll_due(drv, clock)
+        assert all(w.kind != WorkKind.OPEN_SWEEP for w in due.work_items)
+    # A bare subscriber-equivalent (no lease, no orders) still parks the order lane.
+    assert not drv._order_lane_demand()
+
+
+def test_f6_watch_orders_lease_resumes_the_sweep():
+    """(b) Taking a watch_orders lease expresses demand -> the sweep resumes."""
+    clock = _Clock()
+    drv = StateDriver(clock=clock, rng=lambda: 0.0)
+    # Parked first.
+    assert all(w.kind != WorkKind.OPEN_SWEEP for w in _poll_due(drv, clock).work_items)
+    # Lease the order lane awake (demand to discover externally-created orders).
+    drv.lease_orders()
+    due = _poll_due(drv, clock)
+    assert any(w.kind == WorkKind.OPEN_SWEEP for w in due.work_items)
+
+
+def test_f6_tracked_working_order_is_swept_to_terminal_with_no_lease():
+    """(c) A created/seeded working order keeps the sweep alive (no lease held)."""
+    clock = _Clock()
+    drv = StateDriver(clock=clock, rng=lambda: 0.0)
+    # Seed a working order (as create_order/seed_orders would) — NO lease.
+    drv.ingest(SweepResult(open_orders=[order("A", OrderStatus.PENDING)]))
+    assert drv._orders_demand == 0  # no lease held
+    # The tracked non-terminal order alone is demand: the sweep keeps firing.
+    due = _poll_due(drv, clock)
+    assert any(w.kind == WorkKind.OPEN_SWEEP for w in due.work_items)
+    # Drive it to terminal: once it latches Closed it leaves open_server_ids and the
+    # sweep parks (eventual-correctness preserved — we follow it to terminal first).
+    drv.ingest(SweepResult(open_orders=[order("A", OrderStatus.FILLED, filled="10")]))
+    assert drv.snapshot().open_server_ids() == set()
+    due2 = _poll_due(drv, clock)
+    assert all(w.kind != WorkKind.OPEN_SWEEP for w in due2.work_items)
+
+
+def test_f6_releasing_last_lease_with_no_orders_parks_again():
+    """(d) Releasing the last lease with no tracked orders parks the lane again."""
+    clock = _Clock()
+    drv = StateDriver(clock=clock, rng=lambda: 0.0)
+    drv.lease_orders()
+    assert any(
+        w.kind == WorkKind.OPEN_SWEEP for w in _poll_due(drv, clock).work_items
+    )
+    drv.release_orders()
+    assert drv._orders_demand == 0
+    due = _poll_due(drv, clock)
+    assert all(w.kind != WorkKind.OPEN_SWEEP for w in due.work_items)
+
+
+def test_f6_stopped_reports_stopped_and_parks():
+    """A stopped driver reports STOPPED and emits no sweep regardless of demand."""
+    clock = _Clock()
+    drv = StateDriver(clock=clock, rng=lambda: 0.0)
+    drv.lease_orders()  # even with demand...
+    drv.stop()
+    due = _poll_due(drv, clock)
+    assert drv.scheduler.tier == Cadence.STOPPED
+    assert due.work_items == []
+
+
+# ── F7: sweep drop-diff computed ON the pump, post-ingest ──────────────────────
+
+
+def test_f7_drops_computed_from_post_ingest_state_via_take_sweep_drops():
+    """The drop set is computed inside ingest against the authoritative post-fold
+    state and surfaced via take_sweep_drops — not read off-pump."""
+    drv = StateDriver()
+    drv.ingest(SweepResult(open_orders=[order("A", OrderStatus.PENDING),
+                                        order("B", OrderStatus.PENDING)]))
+    # The first sweep saw two NEW open ids; neither dropped (nothing was open before
+    # WITHIN this same sweep's prior state -> both are drops? No: prior state had A,B
+    # already absent, so the first sweep's "prior open" is empty -> no drops).
+    assert drv.take_sweep_drops() == set()
+    # take is destructive: a second take is empty.
+    assert drv.take_sweep_drops() == set()
+
+    # Next sweep omits B: B is the ONLY drop, computed from the post-ingest state.
+    drv.ingest(SweepResult(open_orders=[order("A", OrderStatus.PENDING)]))
+    assert drv.take_sweep_drops() == {OrderId("B")}
+
+
+def test_f7_interleaved_sweeps_cannot_misclassify_a_drop():
+    """Two interleaved sweeps fold in order on the pump; each drop set reflects the
+    state AS OF that sweep's fold, so a transient absence is not misclassified."""
+    drv = StateDriver()
+    # Establish A, B, C open.
+    drv.ingest(SweepResult(open_orders=[order("A", OrderStatus.PENDING),
+                                        order("B", OrderStatus.PENDING),
+                                        order("C", OrderStatus.PENDING)]))
+    drv.take_sweep_drops()
+
+    # Sweep #1 (stale page, omits C). Folds first -> C is its drop.
+    drv.ingest(SweepResult(open_orders=[order("A", OrderStatus.PENDING),
+                                        order("B", OrderStatus.PENDING)]))
+    assert drv.take_sweep_drops() == {OrderId("C")}
+
+    # Sweep #2 (fresher, C back + B gone). Folds next -> B is its drop; C, having been
+    # re-observed open, is NOT a drop here. The post-ingest state drives each diff.
+    drv.ingest(SweepResult(open_orders=[order("A", OrderStatus.PENDING),
+                                        order("C", OrderStatus.PENDING)]))
+    assert drv.take_sweep_drops() == {OrderId("B")}
+    # C is open again (re-observed), not wedged terminal.
+    assert OrderId("C") in drv.snapshot().open_server_ids()
 
 
 # ── scheduler: cadence tiers ───────────────────────────────────────────────────

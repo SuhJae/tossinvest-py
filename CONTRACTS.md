@@ -102,7 +102,7 @@ Bridge with pydantic: `model_config = ConfigDict(alias_generator=to_camel, popul
 - `effective_tps(group, now_kst) -> int`.
 
 ### rate/limiter.py
-- `class RateLimiterRegistry` — holds one limiter per group; `async def acquire(group)` waits for a permit (GCRA, burst=1). Use `aiolimiter.AsyncLimiter` or a hand-rolled GCRA. `set_rate(group, tps)` swaps the bucket (lock-guarded attribute reassignment is fine — single event loop). Preserve burst=1 + drain-on-decrease semantics (see `tossinvest-rust/crates/tossinvest-rate`).
+- `class RateLimiterRegistry` — holds one limiter per group; `async def acquire(group)` waits for a permit (GCRA, burst=1). The implementation is a **hand-rolled GCRA** (`rate/limiter.py::GcraLimiter`), the chosen approach — `aiolimiter` is NOT a dependency. `set_rate(group, tps)` swaps the bucket (lock-guarded attribute reassignment is fine — single event loop). Preserve burst=1 + drain-on-decrease semantics (see `tossinvest-rust/crates/tossinvest-rate`).
 
 ### rate/dynamic.py
 - `RateLimitHeaders` (parsed `X-RateLimit-Limit/Remaining/Reset`, `Retry-After`), `Feedback` (success/429/5xx/timeout + headers), `DynamicLimiter.apply_feedback(fb, now, now_kst)` AIMD — port the control law + tests from `tossinvest-rust/crates/tossinvest-rate/src/dynamic.rs` faithfully (header-authoritative, AIMD on undocumented 429, bounded [floor, documented_baseline], cooldown/hysteresis). Use `time.monotonic()` floats for Instant/Duration.

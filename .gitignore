@@ -17,6 +17,7 @@ venv/
 *.local.sh
 .env
 .env.*
+env.local*
 
 # Editor / OS
 .DS_Store

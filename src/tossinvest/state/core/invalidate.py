@@ -150,6 +150,10 @@ class DirtySet:
         """The invalidation rule table in use."""
         return self._rules
 
+    def set_rules(self, rules: InvalidationRules) -> None:
+        """Swap the invalidation rule table (applied ON the pump — DESIGN §5.4 / F8)."""
+        self._rules = rules
+
     def mark(self, cause: ev.DomainEvent) -> None:
         """Mark everything ``cause`` stales as dirty (coalesced into the set)."""
         for r in self._rules.stale(cause):

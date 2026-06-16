@@ -147,7 +147,6 @@ class Scheduler:
         if speeding_up:
             # multiplicative decrease toward the (faster) tier base
             target = max(base, self._interval * self.config.aimd_decrease)
-            self._interval = max(base, target) if self._interval else base
             self._interval = base if not self._armed else max(base, target)
         else:
             # additive increase, capped at the idle ceiling

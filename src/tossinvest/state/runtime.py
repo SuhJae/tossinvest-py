@@ -48,11 +48,11 @@ from tossinvest.state.control import (
 )
 from tossinvest.state.core.driver import (
     BuyingPowerResult,
-    DropsResult,
     HoldingsResult,
     OpResult,
     OrderbookResult,
     PriceResult,
+    Priority,
     SellableResult,
     StateDriver,
     SubmitResult,
@@ -66,7 +66,13 @@ from tossinvest.state.core.event import (
     OptimisticIntent,
     Sequenced,
 )
-from tossinvest.state.core.invalidate import InvalidationRules
+from tossinvest.state.core.invalidate import (
+    BuyingPower,
+    Holdings,
+    InvalidationRules,
+    Resource,
+    Sellable,
+)
 from tossinvest.state.core.schedule import SchedulerConfig
 from tossinvest.state.core.view import Local, LocalId, ProjectedState
 
@@ -81,11 +87,24 @@ __all__ = [
     "SubmitToken",
     "OrdersLease",
     "PricesLease",
+    "HoldingsLease",
+    "BuyingPowerLease",
+    "SellableLease",
     "RefreshTarget",
     "RefreshOutcome",
     "AppliedConfig",
     "CadenceHint",
 ]
+
+
+# F6R-1: after an op's terminal get_order fails transiently on an UNTRACKED id, the op
+# keeps its order-lane demand lease until either the order surfaces in the snapshot (a
+# sustained sweep minted the row, after which open_server_ids() self-sustains the lane)
+# or this bounded budget elapses. The budget bounds the held demand so a permanently
+# unobservable id (e.g. a typo'd external id with a down endpoint) cannot pin the lane
+# awake forever; it comfortably spans several order-history sweep deadlines.
+_OP_BACKSTOP_TICKS = 40
+_OP_BACKSTOP_INTERVAL = 0.05
 
 
 # ── internal commands (everything funnels back to the single-writer pump) ─────
@@ -129,8 +148,56 @@ class _IngestResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _Reconfigure:
+    """Install a new (already-clamped) scheduler config ON the pump (F8).
+
+    ``reconfigure()`` computes the :class:`AppliedConfig` from a consistent
+    immutable-snapshot read and returns it synchronously, but the driver mutation is
+    applied here on the single-writer pump. The pump re-clamps on its next plan, so
+    any TOCTOU between the caller's clamp and the pump's apply is self-correcting.
+    """
+
+    config: SchedulerConfig
+
+
+@dataclass(frozen=True, slots=True)
+class _SetRules:
+    """Swap the cross-resource invalidation rule table ON the pump (F8)."""
+
+    rules: InvalidationRules
+
+
+@dataclass(frozen=True, slots=True)
 class _Wake:
     """Recompute cadence now (a demand change / off-path apply happened)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _DirtyFetchFailed:
+    """A dirty-invalidation refetch terminated WITHOUT a successful result.
+
+    Carries the resource(s) whose ``_inflight_dirty`` reservation must be released so
+    the next poll can re-arm them (DESIGN §5.4 — otherwise a transient failure wedges
+    the resource permanently). ``remark`` re-marks them dirty for an immediate retry.
+    """
+
+    resources: tuple[Resource, ...]
+    remark: bool = True
+
+
+@dataclass(slots=True)
+class _RefreshGroup:
+    """One in-flight refresh's coalescing group (DESIGN §5.1).
+
+    Late callers ATTACH to the waiter list only while the group is *open*. Once
+    :meth:`_do_refresh`'s I/O completes it ``seal``s the group: a subsequent refresh
+    for the same target then starts a FRESH fetch instead of silently riding a fetch
+    that already finished its I/O (closing the F5 attach-after-I/O-done window).
+    ``_settle_refresh`` fans out to exactly the waiter list it owns.
+    """
+
+    waiters: list[asyncio.Future[RefreshOutcome]]
+    sealed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +215,17 @@ class _RefreshFence:
 
 
 _Command = (
-    _Submit | _Modify | _Cancel | _Seed | _Refresh | _IngestResult | _Wake | _RefreshFence
+    _Submit
+    | _Modify
+    | _Cancel
+    | _Seed
+    | _Refresh
+    | _IngestResult
+    | _Wake
+    | _RefreshFence
+    | _DirtyFetchFailed
+    | _Reconfigure
+    | _SetRules
 )
 
 
@@ -315,6 +392,140 @@ class PricesLease:
             )
 
 
+class HoldingsLease:
+    """A demand lease keeping the holdings overview fresh (async context manager).
+
+    Without an open holdings lease the §5.4 invalidation-on-fill for ``Holdings`` is
+    demand-gated OFF (it stays marked-but-parked at zero cost). Opening this lease
+    arms the gate so a fill triggers a holdings refetch; relax on :meth:`close`.
+    """
+
+    __slots__ = ("_handle", "_closed")
+
+    def __init__(self, handle: StateHandle) -> None:
+        self._handle = handle
+        self._closed = False
+        handle._driver.lease_holdings()
+        handle._wake()
+
+    async def __aenter__(self) -> HoldingsLease:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Release the demand (idempotent)."""
+        if not self._closed:
+            self._closed = True
+            self._handle._driver.release_holdings()
+            self._handle._wake()
+
+    def __del__(self) -> None:  # pragma: no cover - GC timing
+        if not self._closed:
+            warnings.warn(
+                "HoldingsLease was garbage-collected without close(); "
+                "use 'async with handle.watch_holdings()' or call await lease.close()",
+                ResourceWarning,
+                stacklevel=2,
+            )
+
+
+class BuyingPowerLease:
+    """A demand lease keeping cash buying-power fresh (async context manager).
+
+    Arms the §5.4 ``BuyingPower`` invalidation gate (parked at zero cost otherwise).
+    """
+
+    __slots__ = ("_handle", "_closed")
+
+    def __init__(self, handle: StateHandle) -> None:
+        self._handle = handle
+        self._closed = False
+        handle._driver.lease_buying_power()
+        handle._wake()
+
+    async def __aenter__(self) -> BuyingPowerLease:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Release the demand (idempotent)."""
+        if not self._closed:
+            self._closed = True
+            self._handle._driver.release_buying_power()
+            self._handle._wake()
+
+    def __del__(self) -> None:  # pragma: no cover - GC timing
+        if not self._closed:
+            warnings.warn(
+                "BuyingPowerLease was garbage-collected without close(); "
+                "use 'async with handle.watch_buying_power()' or call await lease.close()",
+                ResourceWarning,
+                stacklevel=2,
+            )
+
+
+class SellableLease:
+    """A demand lease keeping a symbol's sellable quantity fresh (context manager).
+
+    Arms the §5.4 ``Sellable(symbol)`` invalidation gate for the leased symbol.
+    """
+
+    __slots__ = ("_handle", "_symbol", "_closed")
+
+    def __init__(self, handle: StateHandle, symbol: str) -> None:
+        self._handle = handle
+        self._symbol = symbol
+        self._closed = False
+        handle._driver.lease_sellable(symbol)
+        handle._wake()
+
+    @property
+    def symbol(self) -> str:
+        """The leased symbol."""
+        return self._symbol
+
+    async def __aenter__(self) -> SellableLease:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Release the per-symbol demand (idempotent)."""
+        if not self._closed:
+            self._closed = True
+            self._handle._driver.release_sellable(self._symbol)
+            self._handle._wake()
+
+    def __del__(self) -> None:  # pragma: no cover - GC timing
+        if not self._closed:
+            warnings.warn(
+                "SellableLease was garbage-collected without close(); "
+                "use 'async with handle.watch_sellable(sym)' or call await lease.close()",
+                ResourceWarning,
+                stacklevel=2,
+            )
+
+
 # ── per-subscriber async bridges ──────────────────────────────────────────────
 
 
@@ -411,6 +622,9 @@ class _Shared:
     account: AccountClient
     commands: asyncio.Queue[_Command]
     cancel: asyncio.Event
+    # the loop the pump runs on (captured at spawn) — used by the F8 same-loop guard
+    # so a future thread-backed pump cannot be reconfigured from a foreign loop.
+    loop: asyncio.AbstractEventLoop | None = None
     subscribers: list[Callable[[Sequenced[DomainEvent]], None]] = field(
         default_factory=list
     )
@@ -421,11 +635,10 @@ class _Shared:
     local_seq: int = 1
     # pending optimistic resolutions keyed by local id / server id
     submit_futures: dict[LocalId, asyncio.Future[OrderId]] = field(default_factory=dict)
-    # in-flight refresh coalescing (DESIGN §5.1): a refresh for a target already in
-    # flight ATTACHES — all waiters fire on the one result.
-    inflight_refresh: dict[object, list[asyncio.Future[RefreshOutcome]]] = field(
-        default_factory=dict
-    )
+    # in-flight refresh coalescing (DESIGN §5.1): a refresh for a target whose group
+    # is still OPEN (I/O not yet complete) ATTACHES — all waiters fire on the one
+    # result. A sealed group (I/O done) no longer accepts attachers.
+    inflight_refresh: dict[object, _RefreshGroup] = field(default_factory=dict)
     # live per-lane cadence hints (fastest wins), keyed by lease identity (id()).
     order_hints: dict[int, CadenceHint] = field(default_factory=dict)
     price_hints: dict[int, CadenceHint] = field(default_factory=dict)
@@ -479,6 +692,7 @@ class StateHandle:
             account=account,
             commands=asyncio.Queue(),
             cancel=asyncio.Event(),
+            loop=asyncio.get_running_loop(),
         )
         handle = cls(shared, clk)
         handle._task = asyncio.create_task(handle._pump(), name="tossinvest-state-pump")
@@ -504,21 +718,54 @@ class StateHandle:
             except asyncio.CancelledError:  # pragma: no cover - defensive
                 pass
             self._task = None
-        # join any straggler child I/O tasks
-        children = list(self._shared.children)
-        for t in children:
-            t.cancel()
-        for t in children:
+        # Cancel + join every straggler child I/O task. A cancelled task's ``finally``
+        # may itself spawn a new child (e.g. _do_refresh -> _settle_refresh), so drain
+        # in a loop until the set is empty rather than snapshotting once (which would
+        # orphan the late spawn and leak it on ``await fence``).
+        while self._shared.children:
+            children = list(self._shared.children)
+            for t in children:
+                t.cancel()
+            for t in children:
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+            self._shared.children -= set(children)
+        # Fail-fast every outstanding future so no awaiter hangs forever (F3): the
+        # pump and the resolvers (_settle_refresh / _post_ingest) are gone, so a
+        # pending refresh()/SubmitToken.resolved() would otherwise deadlock its caller.
+        # set_exception (not cancel) so awaiters get a clear RuntimeError, BEFORE we
+        # clear the registries.
+        err = RuntimeError("state handle shut down")
+        for fut in self._shared.submit_futures.values():
+            if not fut.done():
+                fut.set_exception(err)
+        self._shared.submit_futures.clear()
+        for group in self._shared.inflight_refresh.values():
+            for w in group.waiters:
+                if not w.done():
+                    w.set_exception(err)
+        self._shared.inflight_refresh.clear()
+        # Drain any unhandled command whose reply future is still pending (a _Refresh
+        # or _RefreshFence left in the queue at cancel) and fail those too.
+        while True:
             try:
-                await t
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-        self._shared.children.clear()
+                cmd = self._shared.commands.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            reply = getattr(cmd, "reply", None)
+            if reply is not None and not reply.done():
+                reply.set_exception(err)
         # close subscriber bridges
         for es in self._shared.event_streams:
             es.close()
         for ss in self._shared.snapshot_streams:
             ss.close()
+
+    async def aclose(self) -> None:
+        """Alias for :meth:`shutdown` (symmetry with ``TossClient.aclose``)."""
+        await self.shutdown()
 
     # ── wait-free reads ─────────────────────────────────────────────────────
     def snapshot(self) -> ProjectedState:
@@ -561,6 +808,18 @@ class StateHandle:
     def watch_prices_with(self, symbols: list[str], hint: CadenceHint) -> PricesLease:
         """Lease prices with a cadence ``hint`` (fastest hint wins per lane)."""
         return PricesLease(self, symbols, hint=hint)
+
+    def watch_holdings(self) -> HoldingsLease:
+        """Lease the holdings overview fresh; arms §5.4 holdings invalidation-on-fill."""
+        return HoldingsLease(self)
+
+    def watch_buying_power(self) -> BuyingPowerLease:
+        """Lease cash buying-power fresh; arms §5.4 buying-power invalidation."""
+        return BuyingPowerLease(self)
+
+    def watch_sellable(self, symbol: str) -> SellableLease:
+        """Lease a symbol's sellable quantity fresh; arms §5.4 sellable invalidation."""
+        return SellableLease(self, symbol)
 
     # ── mutations (optimistic) ─────────────────────────────────────────────────
     async def create_order(self, req: OrderCreateRequest) -> SubmitToken:
@@ -625,20 +884,59 @@ class StateHandle:
         the budget: the order lane's floor is clamped against the live
         ``ORDER_HISTORY`` effective TPS and the in-flight OPEN-order count. Returns the
         *as-applied* :class:`AppliedConfig` so the UI can render the clamp honestly.
+
+        FROZEN synchronous signature (CONTRACTS): the clamp is computed here from a
+        consistent immutable-snapshot read (open-order count + effective TPS) and
+        returned synchronously, but the actual driver mutation is routed through a pump
+        command so it lands ON the single writer (F8). The pump re-clamps on its next
+        plan, so any TOCTOU between this clamp and the apply is self-correcting.
         """
+        self._assert_owns_loop("reconfigure")
         applied = self._compute_applied(config)
-        self._driver.config = applied.config
-        self._driver.scheduler.config = applied.config
+        # Route the mutation through the single writer instead of touching driver
+        # internals from the caller context (F8). _Wake follows so the pump re-plans.
+        self._shared.commands.put_nowait(_Reconfigure(config=applied.config))
         self._wake()
         return applied
 
     def with_invalidation_rules(self, rules: InvalidationRules) -> StateHandle:
-        """Override the cross-resource invalidation table (DESIGN §5.4); returns self."""
-        self._driver.dirty._rules = rules
+        """Override the cross-resource invalidation table (DESIGN §5.4); returns self.
+
+        FROZEN signature (CONTRACTS — returns ``self``). The rule swap is applied ON the
+        pump via a command (F8) rather than mutating ``driver.dirty`` from the caller.
+        """
+        self._assert_owns_loop("with_invalidation_rules")
+        self._shared.commands.put_nowait(_SetRules(rules=rules))
         return self
 
+    def _assert_owns_loop(self, op: str) -> None:
+        """Cheap same-event-loop guard (F8).
+
+        Under one event loop the pump-routed mutations are race-free; a foreign-loop
+        caller (e.g. a future thread-backed pump) would not be, so fail fast.
+        """
+        loop = self._shared.loop
+        if loop is None:
+            return
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is not None and current is not loop:
+            raise RuntimeError(
+                f"{op}() must be called from the event loop that owns the pump"
+            )
+
     def _compute_applied(self, config: SchedulerConfig) -> AppliedConfig:
-        """Clamp ``config`` against the live ORDER_HISTORY budget + open-item count."""
+        """Clamp ``config`` against the live ORDER_HISTORY budget + open-item count.
+
+        F8-1: when called synchronously from ``reconfigure()`` (off the pump) this is
+        race-free ONLY because the caller and the pump share one event loop — the read
+        does not await, so no other task (including the pump) can interleave, and
+        ``_assert_owns_loop`` fails fast on a foreign loop. A thread-backed pump would
+        have to route this clamp computation through the pump too (the mutation already
+        is).
+        """
         eff = self._shared.account.client.rate_limiters.effective_tps(
             RateLimitGroup.ORDER_HISTORY
         )
@@ -721,21 +1019,50 @@ class StateHandle:
         if isinstance(cmd, _IngestResult):
             self._publish(self._driver.ingest(cmd.result))
             self._post_ingest(cmd.result)
+            # F7: after a sweep folds, the driver has computed (on the pump) which ids
+            # dropped out. Dispatch a per-id terminal-capture GET_ORDER for each —
+            # drop-from-sweep is the SOLE terminal-fetch trigger (status=CLOSED 400s).
+            if isinstance(cmd.result, SweepResult):
+                drops = self._driver.take_sweep_drops()
+                if drops:
+                    self._dispatch_work(
+                        [
+                            WorkItem(
+                                WorkKind.GET_ORDER,
+                                Priority.OP_RESOLUTION,
+                                order_id=sid,
+                            )
+                            for sid in drops
+                        ]
+                    )
         elif isinstance(cmd, _Submit):
             # Optimistic row NOW, then fire the create.
             self._publish(self._driver.submit(cmd.local_id, cmd.intent))
             self._spawn(self._do_create(cmd))
         elif isinstance(cmd, _Modify):
             self._publish(self._driver.modify(cmd.server_id))
+            # F6R-1: take an order-lane demand lease for the duration of the op so the
+            # F6 demand-gated OPEN sweep keeps running while the op is in flight. If the
+            # op targets an UNTRACKED id (no row, no watch_orders lease) and the single
+            # get_order in _do_op fails transiently, this lease keeps the sweep alive so
+            # the order is eventually listed, minted, and reconciled to terminal. The
+            # lease/release run on the pump-owned demand counter (single writer).
+            self._driver.lease_orders()
             self._spawn(self._do_op(cmd.server_id, "modify", cmd.req))
         elif isinstance(cmd, _Cancel):
             self._publish(self._driver.cancel(cmd.server_id))
+            # F6R-1: see _Modify above — hold order-lane demand for the op window.
+            self._driver.lease_orders()
             self._spawn(self._do_op(cmd.server_id, "cancel", None))
         elif isinstance(cmd, _Seed):
             from tossinvest.model.order import Order
 
             orders = [o for o in cmd.orders if isinstance(o, Order)]
             self._publish(self._driver.ingest(SweepResult(open_orders=orders)))
+            # A seed is a one-shot feed with NO extra network (CONTRACTS): discard any
+            # drop ids the ingest computed so they neither fire a terminal fetch nor
+            # leak into the next real sweep's take_sweep_drops().
+            self._driver.take_sweep_drops()
         elif isinstance(cmd, _Refresh):
             self._admit_refresh(cmd)
         elif isinstance(cmd, _RefreshFence):
@@ -749,6 +1076,18 @@ class StateHandle:
                         legs=cmd.legs,
                     )
                 )
+        elif isinstance(cmd, _DirtyFetchFailed):
+            # A dirty refetch failed transiently: release its inflight reservation so
+            # the next poll can re-arm it (DESIGN §5.4 — never wedge it permanently).
+            self._driver.clear_inflight_dirty(set(cmd.resources), remark=cmd.remark)
+        elif isinstance(cmd, _Reconfigure):
+            # F8: apply the (already-clamped) config ON the pump. The pump re-clamps it
+            # on its very next plan against the live budget, so a stale clamp self-heals.
+            self._driver.config = cmd.config
+            self._driver.scheduler.config = cmd.config
+        elif isinstance(cmd, _SetRules):
+            # F8: swap the invalidation rule table ON the pump (single writer).
+            self._driver.dirty.set_rules(cmd.rules)
         elif isinstance(cmd, _Wake):
             pass  # the loop re-polls from the fresh state
 
@@ -769,38 +1108,41 @@ class StateHandle:
             self._spawn(self._do_work(item))
 
     # ── detached I/O tasks (results funnel back as commands) ────────────────────
-    async def _do_work(self, item: WorkItem) -> None:
+    async def _do_work(self, item: WorkItem) -> None:  # noqa: C901
         sh = self._shared
         acct = sh.account
+        # Dirty-tier fetches reserve their resource in the driver's _inflight_dirty
+        # until a successful result folds (DESIGN §5.4). On a transient failure we must
+        # release that reservation, else the resource wedges dirty-but-never-fetched.
+        dirty_resource = _dirty_resource_for(item)
+        succeeded = False
         try:
             if item.kind == WorkKind.OPEN_SWEEP:
+                # F7: the sweep I/O only FETCHES the open page and funnels it back as a
+                # SweepResult. The DRIVER computes the drop diff against its OWN
+                # authoritative post-ingest state (on the pump, inside ingest); the pump
+                # then dispatches the per-id terminal-capture fetches from
+                # _handle_command. No drop classification happens off the pump here.
                 page = await acct.get_orders(filter=LifecycleGroup.OPEN)
                 await sh.commands.put(_IngestResult(SweepResult(open_orders=page.orders)))
-                drops = self._driver.compute_drops(page.orders)
-                if drops:
-                    dropped = []
-                    for sid in drops:
-                        try:
-                            dropped.append(await acct.get_order(sid))
-                        except Exception:  # noqa: BLE001 - transient; retry next tick
-                            pass
-                    if dropped:
-                        await sh.commands.put(_IngestResult(DropsResult(orders=dropped)))
             elif item.kind == WorkKind.GET_ORDER and item.order_id is not None:
                 o = await acct.get_order(item.order_id)
                 await sh.commands.put(_IngestResult(OpResult(order=o)))
             elif item.kind == WorkKind.HOLDINGS:
                 h = await acct.holdings()
                 await sh.commands.put(_IngestResult(HoldingsResult(holdings=h)))
+                succeeded = True
             elif item.kind == WorkKind.BUYING_POWER:
                 bp = await acct.buying_power(Currency.KRW)
                 await sh.commands.put(_IngestResult(BuyingPowerResult(buying_power=bp)))
+                succeeded = True
             elif item.kind == WorkKind.SELLABLE and item.symbols:
                 sym = item.symbols[0]
                 sq = await acct.sellable_quantity(sym)
                 await sh.commands.put(
                     _IngestResult(SellableResult(symbol=sym, sellable=sq))
                 )
+                succeeded = True
             elif item.kind == WorkKind.PRICES and item.symbols:
                 prices = await acct.client.prices(list(item.symbols))
                 await sh.commands.put(_IngestResult(PriceResult(prices=prices)))
@@ -811,6 +1153,15 @@ class StateHandle:
                 )
         except Exception:  # noqa: BLE001 - transient network; retry next tick
             pass
+        finally:
+            # A dirty-tier fetch that did not queue a successful result (raised, or was
+            # cancelled mid-flight) must release its inflight reservation so the next
+            # poll can re-arm it — otherwise it wedges dirty-but-never-fetched.
+            if dirty_resource is not None and not succeeded:
+                with _suppress_cancelled():
+                    await sh.commands.put(
+                        _DirtyFetchFailed(resources=(dirty_resource,))
+                    )
 
     async def _do_create(self, cmd: _Submit) -> None:
         sh = self._shared
@@ -836,6 +1187,12 @@ class StateHandle:
         self, server_id: OrderId, kind: str, req: OrderModifyRequest | None
     ) -> None:
         sh = self._shared
+        # F6R-1: _handle_command took one order-lane lease per op. We hold it across the
+        # op so the F6 demand-gated OPEN sweep keeps running, and release it exactly once
+        # here. Releasing too early would re-park the lane for an UNTRACKED id (no row,
+        # no watch_orders lease => zero demand), silently losing the order after a
+        # transient get_order failure — the very gap F6R-1 closes.
+        released = False
         try:
             if kind == "cancel":
                 await sh.account.cancel_order(server_id)
@@ -844,27 +1201,56 @@ class StateHandle:
             # Poll the ORIGINAL id to watch CANCELED vs revert vs fill-wins-race.
             o = await sh.account.get_order(server_id)
             await sh.commands.put(_IngestResult(OpResult(order=o)))
-        except Exception:  # noqa: BLE001 - transient; the sweep backstop catches it
-            pass
+        except Exception:  # noqa: BLE001
+            # The op's terminal poll failed transiently. The lease alone is not enough
+            # if this task resolves faster than one sweep deadline (the lane would park
+            # before any sweep mints the row), so KEEP the lease until either the order
+            # surfaces in the snapshot (a sustained sweep listed + minted it, after which
+            # open_server_ids() self-sustains the lane to terminal) or a bounded budget
+            # elapses. This is the demand-gated sweep backstop made reliable for the
+            # untracked-id window; the snapshot read is a wait-free immutable reference.
+            from tossinvest.state.core.view import Server
+
+            key = Server(server_id)
+            for _ in range(_OP_BACKSTOP_TICKS):
+                snap = self._driver.snapshot()
+                if key in snap.orders or server_id in snap._server_index:
+                    break
+                await asyncio.sleep(_OP_BACKSTOP_INTERVAL)
+        finally:
+            # Release exactly once even if the task is cancelled mid-flight at shutdown
+            # (mirrors the _DirtyFetchFailed dirty-release finally in _do_work).
+            if not released:
+                released = True
+                with _suppress_cancelled():
+                    self._driver.release_orders()
+                    self._wake()
 
     def _admit_refresh(self, cmd: _Refresh) -> None:
         """Admit a refresh on the pump (single writer → race-free coalescing).
 
-        A target already in flight ATTACHES (DESIGN §5.1): the new caller's future
-        joins the in-flight list and fires on the one fetch's result — no double-fetch.
-        Otherwise the target's fetch is dispatched as URGENT (priority-0) work.
+        A target whose group is still OPEN ATTACHES (DESIGN §5.1): the new caller's
+        future joins the in-flight list and fires on the one fetch's result — no
+        double-fetch. If the only group for this target has already SEALED (its I/O
+        finished but it is still settling its fold-time fence), a late attacher would
+        otherwise ride a fetch that no longer reflects its request (the F5 window), so
+        we install a FRESH group and dispatch a new fetch instead.
         """
         sh = self._shared
         key = cmd.target.coalesce_key
-        waiters = sh.inflight_refresh.get(key)
-        if waiters is not None:
+        group = sh.inflight_refresh.get(key)
+        if group is not None and not group.sealed:
             # Coalesce: attach to the in-flight fetch (its fence fires us too).
-            waiters.append(cmd.reply)
+            group.waiters.append(cmd.reply)
             return
-        sh.inflight_refresh[key] = [cmd.reply]
-        self._spawn(self._do_refresh(cmd))
+        # No open group: start a fresh fetch. _do_refresh / _settle_refresh own the
+        # group object directly (not by re-reading the dict), so a sealed group still
+        # awaiting its fence can coexist with this new open one under the same key.
+        new_group = _RefreshGroup(waiters=[cmd.reply])
+        sh.inflight_refresh[key] = new_group
+        self._spawn(self._do_refresh(cmd, new_group))
 
-    async def _do_refresh(self, cmd: _Refresh) -> None:
+    async def _do_refresh(self, cmd: _Refresh, group: _RefreshGroup) -> None:
         sh = self._shared
         acct = sh.account
         t = cmd.target
@@ -905,15 +1291,23 @@ class StateHandle:
         except Exception:  # noqa: BLE001
             pass
         finally:
-            # Resolve at fold-time: enqueue a fence behind the queued ingests (FIFO),
-            # so when it folds the reported generation already includes this refresh.
+            # SEAL the group the instant the I/O is known complete (DESIGN §5.1 / F5):
+            # a refresh for the same target admitted from here on starts a FRESH fetch
+            # rather than attaching to one whose I/O has already finished. Then resolve
+            # at fold-time: enqueue a fence behind the queued ingests (FIFO), so when it
+            # folds the reported generation already includes this refresh.
+            group.sealed = True
             admitted_after = max(0.0, self._clock() - cmd.requested_at)
             self._spawn(
-                self._settle_refresh(cmd.target, tuple(legs), admitted_after)
+                self._settle_refresh(cmd.target, group, tuple(legs), admitted_after)
             )
 
     async def _settle_refresh(
-        self, target: RefreshTarget, legs: tuple[RefreshLeg, ...], admitted_after: float
+        self,
+        target: RefreshTarget,
+        group: _RefreshGroup,
+        legs: tuple[RefreshLeg, ...],
+        admitted_after: float,
     ) -> None:
         sh = self._shared
         key = target.coalesce_key
@@ -925,10 +1319,12 @@ class StateHandle:
             _RefreshFence(reply=fence, admitted_after=admitted_after, coalesced=False, legs=legs)
         )
         outcome = await fence
-        # Clear the in-flight entry on the pump's next turn and fan the result out to
-        # all attached waiters (the originator gets coalesced=False, the rest True).
-        waiters = sh.inflight_refresh.pop(key, [])
-        for i, w in enumerate(waiters):
+        # Clear the key ONLY if this group still occupies it (a fresh group admitted
+        # after we sealed must not be evicted), and fan the result out to exactly the
+        # waiters THIS group owns (the originator gets coalesced=False, the rest True).
+        if sh.inflight_refresh.get(key) is group:
+            del sh.inflight_refresh[key]
+        for i, w in enumerate(group.waiters):
             if not w.done():
                 w.set_result(
                     outcome if i == 0 else replace(outcome, coalesced=True)
@@ -936,11 +1332,23 @@ class StateHandle:
 
     # ── publish: assign seq, set the immutable ref, THEN notify ────────────────
     def _publish(self, events: list[DomainEvent]) -> None:
+        """Sequence and broadcast the published events of ONE driver step.
+
+        The events are already folded; the driver exposes the final immutable
+        snapshot. Every event in the batch is anchored to that snapshot's
+        ``generation`` (DESIGN §4.4): generation-advancing facts carry their own
+        post-fold generation, and the *derived* delta-stream facts (``FillAdded`` /
+        ``OrderFinalized``, whose standalone fold is a no-op) ride the generation of
+        the sibling ``OrderObserved`` they were minted alongside. A lagged consumer
+        re-pulling :meth:`snapshot` therefore lands at exactly ``seq``.
+        """
+        if not events:
+            return
         sh = self._shared
+        snapshot = self._driver.snapshot()  # already-folded immutable ref
+        seq = snapshot.generation
+        sh.seq = max(sh.seq, seq)
         for e in events:
-            sh.seq += 1
-            seq = sh.seq
-            snapshot = self._driver.snapshot()  # already-folded immutable ref
             sequenced: Sequenced[DomainEvent] = Sequenced(seq=seq, event=e)
             # PUBLISH the snapshot to watch streams BEFORE notifying subscribers.
             for ss in sh.snapshot_streams:
@@ -982,7 +1390,9 @@ class StateHandle:
         try:
             o = await sh.account.get_order(order_id)
             await sh.commands.put(_IngestResult(OpResult(order=o)))
-        except Exception:  # noqa: BLE001 - transient; sweep backstop catches it
+        except Exception:  # noqa: BLE001
+            # transient; the demand-gated sweep backstop catches it — a just-confirmed
+            # kicked order sits in open_server_ids(), which keeps the order lane awake.
             pass
 
     # ── child task bookkeeping (keep strong refs) ──────────────────────────────
@@ -1005,6 +1415,26 @@ class _suppress_cancelled:
         tb: TracebackType | None,
     ) -> bool:
         return exc_type is not None and issubclass(exc_type, asyncio.CancelledError)
+
+
+def _dirty_resource_for(item: WorkItem) -> Resource | None:
+    """The dirty-invalidation resource a work item reserves (None for non-dirty work).
+
+    Only ``DIRTY_INVALIDATION``-priority holdings/buying-power/sellable fetches hold a
+    ``_inflight_dirty`` reservation; the periodic/lease-driven price + sweep work does
+    not, so it returns None and never emits a :class:`_DirtyFetchFailed`.
+    """
+    from tossinvest.state.core.driver import Priority
+
+    if item.priority is not Priority.DIRTY_INVALIDATION:
+        return None
+    if item.kind == WorkKind.HOLDINGS:
+        return Holdings()
+    if item.kind == WorkKind.BUYING_POWER:
+        return BuyingPower()
+    if item.kind == WorkKind.SELLABLE and item.symbols:
+        return Sellable(symbol=item.symbols[0])
+    return None
 
 
 def _intent_of(req: OrderCreateRequest) -> OptimisticIntent:
